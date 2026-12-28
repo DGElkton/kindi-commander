@@ -11,16 +11,18 @@ supports them; Commander does not guarantee that a model fits a particular GPU.
 - Monitor VRAM, temperature, load and the context window each model actually received.
 - Set startup policies, check for upgrades and manage local or mounted NAS backups.
 
+![Kindi Commander dashboard with sample data](https://github.com/DGElkton/kindi-commander/releases/download/v0.2.0-beta3/dashboard.png)
+
 ## Install and open
 
 **Target:** Ubuntu 24.04 desktop, local Docker Engine, NVIDIA driver and NVIDIA Container Toolkit
 for managed GPU instances. Use a trusted local Docker account and a graphical session. The
 package installs the GUI and desktop dependencies, not Docker, drivers, or the Container Toolkit.
 
-Download the single-file installer from [GitHub Releases](https://github.com/DGElkton/kindi-commander/releases) for Ubuntu 24.04 x86-64 and run it as your desktop user.
+Download the [Beta 3 installer](https://github.com/DGElkton/kindi-commander/releases/download/v0.2.0-beta3/install-kindi-commander-0.2.0.beta3.py) for Ubuntu 24.04 x86-64 and run it as your desktop user.
 
     cd ~/Downloads
-    python3 install-kindi-commander-0.2.0~beta3.py
+    python3 install-kindi-commander-0.2.0.beta3.py
 
 It contains the Debian package. APT installs required desktop dependencies. The setup helper
 checks local Docker access and compares host GPU UUIDs with a temporary Ubuntu container.
@@ -33,10 +35,11 @@ If account access changes, log out and back in. After a driver install reboot. T
 The GPU check needs a local ubuntu:24.04 image and runs a temporary container.
 
 Alternatively install only the Debian package with APT if Docker and GPU access already work.
+GitHub downloads use a period before beta3. Locally built filenames use a tilde instead.
 For a source build, see [build and test](CONTRIBUTING.md).
 
     cd ~/Downloads
-    sudo apt install ./kindi-commander_0.2.0~beta3_all.deb
+    sudo apt install ./kindi-commander_0.2.0.beta3_all.deb
 
 Then open **Kindi Commander** from Ubuntu's **Show Apps** menu as your normal user. No terminal
 needs to stay open for the GUI. Operations that open a separate maintenance terminal should
