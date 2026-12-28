@@ -1,0 +1,69 @@
+name: Ubuntu package
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      draft:
+        description: Prepare a draft from an approved release tag
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-tk python3-venv xauth xvfb libglib2.0-bin python3-pil desktop-file-utils
+      - name: Test with a virtual display
+        run: xvfb-run -a /usr/bin/python3 -m unittest -v
+      - name: Build and validate
+        env:
+          KINDI_COMMANDER_MAINTAINER: ${{ vars.KINDI_COMMANDER_MAINTAINER }}
+          DRAFT: ${{ inputs.draft }}
+        run: |
+          if [[ "$DRAFT" == true ]]; then
+            /usr/bin/python3 build.py --release
+            test "$GITHUB_REF" = "refs/tags/v$(dpkg-deb -f outputs/*.deb Version | tr '~' '-')"
+          else
+            /usr/bin/python3 build.py
+          fi
+          (cd outputs && sha256sum -c SHA256SUMS)
+          python3 outputs/install-*.py --help
+          dpkg-deb --info outputs/*.deb
+          sudo apt-get install -y ./outputs/*.deb
+          desktop-file-validate /usr/share/applications/kindi-commander.desktop
+          test -x /usr/bin/kindi-commander
+          kindi-commander-setup --help
+          cmp setup_host.py /usr/bin/kindi-commander-setup
+          cmp commander.py /usr/bin/kindi-commander
+          xvfb-run -a /usr/bin/python3 -m tests.dashboard
+          sudo apt-get remove -y kindi-commander
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ubuntu-package
+          path: outputs/
+          if-no-files-found: error
+  draft:
+    needs: check
+    if: github.event_name == 'workflow_dispatch' && inputs.draft && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ubuntu-package
+      - name: Create unpublished draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum -c SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes *.deb *.zip install-*.py SHA256SUMS dashboard.png
