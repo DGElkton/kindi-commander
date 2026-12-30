@@ -13,18 +13,44 @@ supports them; Commander does not guarantee that a model fits a particular GPU.
 
 ![Kindi Commander dashboard with sample data](https://github.com/DGElkton/kindi-commander/releases/download/v0.2.0-beta3/dashboard.png)
 
+## Planner and model selection in 0.3.0 beta 3
+
+**New instance** creates a Commander-managed Docker container. The list starts with 10 model IDs from the Kindi 1.3.5 CUDA catalog. Each time the dialog opens it also checks the stable upstream catalog and asks the locally tagged CUDA image for its model list. It reads literal model names from the release source as text. No upstream Python is imported. Discovery can miss entries when upstream changes its format, the network is offline, or Docker is unavailable. For models beyond the original three Bonsai IDs, installation checks the pulled image's catalog before creating a data directory. A catalog entry does not guarantee hardware compatibility.
+
+**Planner** opens from the menu or New instance. Choose Refresh image if no CUDA image is present or your local image is old. This pulls the current CUDA tag without replacing running containers. Reopen the window to refresh its model list. All GPU numbers refer to this computer.
+
+1. On **Group and ports**, choose a new group name, parent directory, initial port and optional router port. Set the router to 0 to disable it. The first port is a starting point. Kindi can reserve or skip ports, so read the result.
+2. Under **Models and GPUs**, Automatic asks Kindi for recommendations. Pick a model and click Add to models for each desired server, or enter IDs such as `9b,2b`. Leave the list empty to let Kindi suggest a setup. Explicit GPU numbers override Kindi's busy-card filter. Click Proposals and enter the number you want.
+3. For Placement, select one or more GPU rows and click Add server. For example `27b:0,1` requests a single model split across two cards. `9b:0@8110 2b:1@8111` requests separate models. A plan cannot reuse a GPU. Model names used by the planner differ from container IDs.
+4. Plan displays actual assignments. Save plan writes a new JSON file. Load imports just the model, GPU and port selections into Placement, then Kindi recalculates the plan with your current group settings. Check the new router port. Loading never executes commands in a plan file.
+5. Preview runs the upstream installer in a temporary directory. Install generates and previews a fresh plan and uses that same plan file for the installation. Inspect the terminal and type INSTALL only if the final placement is right. Available memory can change the proposals. Installer and image versions may differ. Upstream may download source files even during a preview.
+6. Installer and Setup number modes go directly through the official installer. Use Installer options for GPU/CPU, model, configuration number, network, Bridge, pairing and drafting choices. Preview the menu before choosing a setup number. The upstream installer may ask additional questions. Help shows its live options.
+
+These are new installer-managed groups. They are separate from the original installer upgrade and Commander-managed containers. They can share a data directory within the group and start automatically at boot. Do not use Upgrade original install for them. Docker containers appear as existing instances. Native services and the router do not have full lifecycle controls. The installer can change system-wide services and Bridge. Review the plan on a test machine first.
+
+This beta applies Docker-mode installations only. Podman, runtime auto-selection, explicit Arc and Vulkan selections and DeepSeek plans are preview only. Custom source overrides, unattended installation and custom API-key entry are omitted. LAN uses the installer's generated credential. Hardware-specific options can be ignored or rejected by upstream.
+
+### Experimental manual GPU sharing
+
+To try two models on one GPU, measure each peak on its own under the intended context and load. Choose **Prepare for shared GPU** in New instance for the additional model. This selects Manual start only and creates it stopped. Start the primary instance, wait for Ready, then select Start on the second one. Enter the additional peak memory in MiB. Commander checks the driver-reported free memory again and requires 512 MiB of headroom. This is a check, not a reservation. A wrong estimate or later growth can still interrupt both servers. Only ready managed containers on a known single GPU can be peers. To change an existing second instance, use Details and set Manual start only. No shared auto-start is enabled.
+
+The official planner and installer are described in [Kindi's installation guide](https://github.com/ahtx/kindi/blob/4a3e4e2cb9f0271c055deef6f2267fd51dcdab8f/docs/INSTALL.md).
+
+
 ## Install and open
 
 **Target:** Ubuntu 24.04 desktop, local Docker Engine, NVIDIA driver and NVIDIA Container Toolkit
 for managed GPU instances. Use a trusted local Docker account and a graphical session. The
 package installs the GUI and desktop dependencies, not Docker, drivers, or the Container Toolkit.
 
-Download the [Beta 3 installer](https://github.com/DGElkton/kindi-commander/releases/download/v0.2.0-beta3/install-kindi-commander-0.2.0.beta3.py) for Ubuntu 24.04 x86-64 and run it as your desktop user.
+Download the [0.3.0 Beta 3 installer](https://github.com/DGElkton/kindi-commander/releases/download/v0.3.0-beta3/install-kindi-commander-0.3.0.beta3.py) for Ubuntu 24.04 x86-64 and run it as your desktop user.
 
     cd ~/Downloads
-    python3 install-kindi-commander-0.2.0.beta3.py
+    python3 install-kindi-commander-0.3.0.beta3.py
 
-It contains the Debian package. APT installs required desktop dependencies. The setup helper
+GitHub downloads use a period before beta3. Locally built filenames use a tilde instead.
+
+The installer contains the Debian package. APT installs required desktop dependencies. The setup helper
 checks local Docker access and compares host GPU UUIDs with a temporary Ubuntu container.
 It prompts before optional system changes, including adding the NVIDIA APT source, granting
 root-equivalent Docker group access, installing a driver or restarting Docker. Use a maintenance
@@ -35,11 +61,11 @@ If account access changes, log out and back in. After a driver install reboot. T
 The GPU check needs a local ubuntu:24.04 image and runs a temporary container.
 
 Alternatively install only the Debian package with APT if Docker and GPU access already work.
-GitHub downloads use a period before beta3. Locally built filenames use a tilde instead.
+The screenshot above shows the previous dashboard. This beta adds Planner.
 For a source build, see [build and test](CONTRIBUTING.md).
 
     cd ~/Downloads
-    sudo apt install ./kindi-commander_0.2.0.beta3_all.deb
+    sudo apt install ./kindi-commander_0.3.0.beta3_all.deb
 
 Then open **Kindi Commander** from Ubuntu's **Show Apps** menu as your normal user. No terminal
 needs to stay open for the GUI. Operations that open a separate maintenance terminal should
@@ -74,7 +100,7 @@ and https://docs.docker.com/engine/install/ubuntu/ for host setup.
    Existing Kindi containers are identified by image or name and Kindi environment variables.
    They may expose every card, use host networking or have no discoverable published port.
    Check Details before controlling them. Native processes outside Docker are not managed.
-2. Choose New instance. Select a GPU and an upstream-supported model that fits it.
+2. Choose New instance. Commander preserves capitalization. For example, `Hindsight-9B` creates the container `kindi-Hindsight-9B`. Use 1-40 ASCII letters, digits, hyphens or underscores, starting with a letter or digit. Select a GPU and an upstream-supported model that fits it.
    For example, try a small model on one GPU on port 8094 and a second instance on another
    GPU on port 8095, if those ports are free. Check actual VRAM and context under Details.
    Stop the active model before starting another on the same card. An existing container with
@@ -183,7 +209,7 @@ replacing the container. Enable the Docker service at boot. Commander can stay c
   All other instances sharing that card must be manual. First start a newly created
   container at least once. Always and Remember cannot share a card.
 
-Commander blocks simultaneous starts on overlapping GPUs and treats unknown
+Commander normally blocks simultaneous starts on overlapping GPUs and treats unknown
 assignments conservatively. It checks detected local Kindi containers, not unrelated
 GPU programs. External Docker changes can bypass these checks. Existing conflicts
 are flagged on the dashboard. Resolve them before rebooting. Commander sets parked
