@@ -25,6 +25,25 @@ class Tests(unittest.TestCase):
             setattr(self,'mock_'+method,mock.start())
             self.addCleanup(mock.stop)
         self.p=dict(slug='new',model=MODELS[0],base='/tmp',gpu='GPU-demo0',bind='127.0.0.1',port='8096',ctx='24576')
+    def test_instance_name_guidance(self):
+        spec=dict(self.p,slug='Hindsight-9B')
+        path=check(spec,self.gs,self.ps,False)
+        self.assertEqual(path.name,'Hindsight-9B')
+        args=command(spec,path,'1000:1000')
+        name='kindi-Hindsight-9B'
+        self.assertEqual(args[args.index('--name')+1],name)
+        self.assertEqual(bridge_home(name).name,name)
+        self.assertTrue(deletable(dict(self.ps[0],name=name)))
+        self.assertEqual(slug_for('New-2.5B'),'New-2-5B')
+        with self.assertRaisesRegex(ValueError,'already assigned'):
+            check(spec,self.gs,[dict(self.ps[0],name=name)],False)
+        for invalid in ('Bad Name','_name','a'*41,''):
+            with self.assertRaises(ValueError) as caught:
+                check_instance_name(invalid)
+            self.assertIn('A-Z, a-z',str(caught.exception))
+        for valid in ('hindsight-9b','1_model','a'*40):
+            check_instance_name(valid)
+
     def test_validation(self):
         check(self.p,self.gs,self.ps,False)
         for k,v in [('port','8094'),('slug','../outside'),('slug','bonsai-2b'),('gpu','fake'),('ctx','0'),('model','oops'),('bind','other')]:
@@ -42,7 +61,7 @@ class Tests(unittest.TestCase):
     def test_upgrade(self):
         for state,healthy in [('running',True),('running',False),('exited',False)]:
             with TemporaryDirectory() as tmp:
-                obj=dict(Name='/kindi-new',Id='a'*64,Image='old',Config=dict(Image=IMAGE,Labels={LABEL:'GPU-demo0'},User='1000:1000',Env=['KINDI_MODEL=bonsai-2b','KINDI_CTX=24576']),State=dict(Status=state),HostConfig=dict(PortBindings={'8093/tcp':[dict(HostIp='127.0.0.1',HostPort='8096')]}),Mounts=[dict(Source=tmp,Destination='/data')])
+                obj=dict(Name='/kindi-NeW',Id='a'*64,Image='old',Config=dict(Image=IMAGE,Labels={LABEL:'GPU-demo0'},User='1000:1000',Env=['KINDI_MODEL=bonsai-2b','KINDI_CTX=24576']),State=dict(Status=state),HostConfig=dict(PortBindings={'8093/tcp':[dict(HostIp='127.0.0.1',HostPort='8096')]}),Mounts=[dict(Source=tmp,Destination='/data')])
                 calls=[]
                 def fake(*a,**kw):
                     calls.append(a)

@@ -101,7 +101,7 @@ with deb.open('rb') as f:
     assert not f.read()
 source=out/f'Kindi-Commander-{version}-source.zip'
 with zipfile.ZipFile(source,'w',zipfile.ZIP_DEFLATED) as z:
-    names=['commander.py','setup_host.py','tests/test_setup.py','tests/test_app.py','tests/__init__.py','tests/dashboard.py',
+    names=['commander.py','setup_host.py','tests/test_setup.py','tests/test_planner.py','tests/test_app.py','tests/__init__.py','tests/dashboard.py',
            'README.md','build.py','.gitignore','.gitattributes','CHANGELOG.md',
            'CONTRIBUTING.md','SECURITY.md','docs/RELEASE.md','.github/workflows/ubuntu.yml',
            '.github/ISSUE_TEMPLATE/bug.md','.github/ISSUE_TEMPLATE/feature.md']

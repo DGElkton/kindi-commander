@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.0~beta3
+
+- Allow uppercase letters in instance and Planner group names. Preserve capitalization in generated container names and folders.
+
+## 0.3.0~beta2
+
+- Clarified Commander's lowercase naming rule and added a suggested spelling when only the case needs changing.
+
+## 0.3.0~beta1
+
+- Added model discovery, Kindi proposals and GPU placement, installer previews and a guarded manual GPU sharing option.
+
 ## 0.2.0~beta3
 
 - First public beta. Includes the MIT license, setup checks and updated documentation.

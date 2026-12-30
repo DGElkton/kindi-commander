@@ -16,7 +16,7 @@ SCRIPT=str(Path(__file__).resolve())
 import errno, platform, traceback
 if os.name=='posix':import pty
 LOGDIR=Path.home()/'.local/state/kindi-commander'
-VERSION='0.2.0~beta3'
+VERSION='0.3.0~beta3'
 TITLE='Kindi Commander v'+VERSION
 PRIVATE=re.compile(r'(?i)authorization|bearer\s|api[ _-]?key|password|passwd|secret|access[ _-]?token|token\s*["\x27]?\s*[:=]|credential|cookie|private key|://[^/\s]+@|\b(?:sk-|ghp_|github_pat_|hf_)[A-Za-z0-9_-]+|[?&](?:key|sig|auth)=|(?:prompt|messages?|content|completion|response|input)\s*["\x27]?\s*[:=]')
 def clean(line):
@@ -72,7 +72,7 @@ def capture(argv):
     finally:os.close(master)
 
 def logged_operation(mode,value):
-    label={'--delete':'Delete instance','--context':'Adjust context','--backup':'Instance backup','--legacy':'Original installer','--plan':'Original installer dry run','--install':'New instance','--upgrade':'Container update'}[mode]
+    label={'--advanced':'Official group installer','--refresh-image':'Refresh CUDA image','--delete':'Delete instance','--context':'Adjust context','--backup':'Instance backup','--legacy':'Original installer','--plan':'Original installer dry run','--install':'New instance','--upgrade':'Container update'}[mode]
     record('=== '+label+' | Commander '+VERSION+' ===','maintenance.log',True)
     try:
         code=capture([sys.executable,'-u',SCRIPT,'--worker',mode,value])
@@ -108,14 +108,15 @@ def run(*args,timeout=12):
     return p.stdout.strip()
 
 def cards():
-    data=run('nvidia-smi','--query-gpu=index,uuid,name,memory.used,memory.total,utilization.gpu,temperature.gpu','--format=csv,noheader,nounits')
-    return [dict(index=i,id=u,name=n,used=int(a) if a.isdigit() else None,total=int(b) if b.isdigit() else None,load=c,temp=t)
-            for i,u,n,a,b,c,t in csv.reader(data.splitlines(),skipinitialspace=True)]
+    data=run('nvidia-smi','--query-gpu=index,uuid,name,memory.used,memory.total,utilization.gpu,temperature.gpu,memory.free','--format=csv,noheader,nounits')
+    return [dict(index=i,id=u,name=n,used=int(a) if a.isdigit() else None,total=int(b) if b.isdigit() else None,load=c,temp=t,free=int(f) if f.isdigit() else None)
+            for i,u,n,a,b,c,t,f in csv.reader(data.splitlines(),skipinitialspace=True)]
 
 def parse(d):
     cfg,h=d['Config'],d['HostConfig']
     name=d['Name'].lstrip('/')
     if name.startswith('kc-backup-'):return
+    if name.endswith('-route') and (cfg.get('Cmd') or [''])[0]=='route' and not h.get('DeviceRequests'):return
     env=dict(x.split('=',1) for x in cfg.get('Env') or [] if '=' in x)
     gpu=(cfg.get('Labels') or {}).get(LABEL)
     image=cfg['Image']
@@ -159,10 +160,16 @@ def ready(p):
     finally:con.close()
     return False
 
+INSTANCE_SLUG=r'[A-Za-z0-9][A-Za-z0-9_-]{0,39}'
+INSTANCE_NAME='kindi-'+INSTANCE_SLUG
+
+def check_instance_name(name):
+    if not re.fullmatch(INSTANCE_SLUG,name):
+        raise ValueError('Use 1-40 characters (A-Z, a-z, 0-9, hyphens or underscores). Start with a letter or digit.')
+
 def check(p,gs,ps,live=True):
-    if not re.fullmatch('[a-z0-9][a-z0-9_-]{0,39}',p['slug']):
-        raise ValueError('Use 1–40 lowercase letters, digits, hyphens or underscores. Start with a letter or digit.')
-    if p['model'] not in MODELS or p['gpu'] not in [g['id'] for g in gs]:raise ValueError('Select an available NVIDIA GPU and model.')
+    check_instance_name(p['slug'])
+    if (p['model'] not in MODELS and p['model'] not in BUNDLED) or p['gpu'] not in [g['id'] for g in gs]:raise ValueError('Select an available NVIDIA GPU and model.')
     if not 1024<=int(p['port'])<=65535 or not 512<=int(p['ctx'])<=262144:raise ValueError('Use port 1024–65535 and context 512–262144.')
     if p['bind'] not in ('127.0.0.1','0.0.0.0'):raise ValueError('Invalid bind address.')
     folder=Path(p['base']).expanduser()
@@ -273,11 +280,14 @@ def install(p):
     p.setdefault('policy','unless-stopped')
     existing=instances()
     guard(p,existing)
+    if not valid_id(p['model']):raise ValueError('Invalid model ID.')
+    if p['model'] not in MODELS:MODELS.append(p['model'])
     check(p,cards(),existing)
     print('Preparing',p['model'],'on',p['gpu'],'\nImage:',IMAGE,flush=True)
     opts=run('docker','info','--format','{{json .SecurityOptions}}')
     user='0:0' if 'rootless' in opts else f'{os.getuid()}:{os.getgid()}'
     sp.run(['docker','pull',IMAGE],check=True)
+    verify_catalog(p['model'])
     key=generate_key() if p['bind']==LAN else ''
     ps=instances()
     guard(p,ps)
@@ -873,7 +883,7 @@ def tokens(mode,custom):
 
 def can_adjust(p):
     return (not p.get('compose') and p['state'] in ('created','running','exited')
-            and ((p['managed'] and p['image']==IMAGE and p['model'] in MODELS)
+            and ((p['managed'] and p['image']==IMAGE and valid_id(p['model']))
                  or (p['name']=='kindi' and re.fullmatch(r'kindi:v?[\d.]+',p['image']) and re.fullmatch('bonsai2-[249]b',p['model']))))
 
 def context_caption(p):
@@ -885,7 +895,8 @@ def context_caption(p):
 
 def memory_text(g):
     if not g or not g.get('total') or g.get('used') is None:return 'VRAM unavailable'
-    return f"{g['total']-g['used']:,} MiB free of {g['total']:,} MiB"
+    free=g.get('free') if g.get('free') is not None else g['total']-g['used']
+    return f"{free:,} MiB free of {g['total']:,} MiB"
 
 def context_controls(parent,initial=None):
     mode=tk.StringVar(parent,'Custom' if initial else 'Default')
@@ -1112,9 +1123,10 @@ def upgrade(cid,options=None):
     target=options.get('bind',p['bind'])
     if target not in (LOCAL,LAN):raise ValueError('Invalid network choice.')
     p['slug']=p['name'].removeprefix('kindi-')
-    if not Path(p['path']).is_dir() or not p['path'] or p['model'] not in MODELS or not re.fullmatch('kindi-[a-z0-9][a-z0-9_-]{0,39}',p['name']):raise ValueError('Check model and data mount.')
+    if not Path(p['path']).is_dir() or not p['path'] or not valid_id(p['model']) or not re.fullmatch(INSTANCE_NAME,p['name']):raise ValueError('Check model and data mount.')
     pull=options.get('pull',True)
     if pull:sp.run(['docker','pull',IMAGE],check=True)
+    verify_catalog(p['model'])
     image=run('docker','image','inspect','--format','{{.Id}}',IMAGE)
     if not pull and image!=d['Image'] and target!=p['bind']:
         raise ValueError('The image tag changed. Review with image upgrade enabled.')
@@ -1179,7 +1191,7 @@ def upgrade(cid,options=None):
 def deletable(p):
     if p.get('compose') or p['state'] not in ('running','exited','created'):return False
     if p['managed']:
-        return p['image']==IMAGE and bool(re.fullmatch(r'kindi-[a-z0-9][a-z0-9_-]{0,39}',p['name']))
+        return p['image']==IMAGE and bool(re.fullmatch(INSTANCE_NAME,p['name']))
     return p['name']=='kindi' and bool(re.fullmatch(r'kindi:v?[\d.]+',p['image']))
 
 DELETE_FIELDS=('id','name','path','model','gpu','port','image','state','managed','bind')
@@ -1263,7 +1275,7 @@ def safe_folder(path):
     home=Path.home().resolve()
     if (not shutil.which('gio') or not path.is_absolute() or len(path.parts)<4 or path.resolve()!=path
         or not path.is_dir() or path.is_mount() or path==home or path in home.parents
-        or not re.fullmatch('[a-z0-9][a-z0-9_-]{0,39}',path.name)):
+        or not re.fullmatch(INSTANCE_SLUG,path.name)):
         raise ValueError('Cannot safely move this folder. Keep the folder in place.')
     info=path.stat()
     if info.st_uid!=os.getuid():raise ValueError('Folder ownership mismatch.')
@@ -1634,7 +1646,12 @@ def delete_dialog(parent,p):
 def maintenance(mode,value):
     with operation_lock():
         configure()
-        if mode=='--delete':delete_instance(json.loads(value))
+        if mode=='--advanced':advanced(json.loads(value))
+        elif mode=='--refresh-image':
+            local()
+            sp.run(['docker','pull',IMAGE],check=True)
+            print('Refresh complete. Reopen New instance to read the updated catalog.')
+        elif mode=='--delete':delete_instance(json.loads(value))
         elif mode=='--context':adjust_context(value)
         elif mode=='--install':install(json.loads(value))
         elif mode in ('--legacy','--upgrade') and value.startswith('{'):
@@ -1766,12 +1783,12 @@ def network_options(w,row,bind,original=False,installed=False):
     return lambda:dict(bind=NETWORKS[network.get()],bridge=bridge.get())
 
 def bridge_home(name):
-    if not re.fullmatch(r'kindi-[a-z0-9][a-z0-9_-]{0,39}',name):raise ValueError('Unexpected instance name.')
+    if not re.fullmatch(INSTANCE_NAME,name):raise ValueError('Unexpected instance name.')
     return Path.home()/'.local/share/kindi-commander/bridges'/name
 
 def upgrade_dialog(p):
     original=not p['managed']
-    if (not original and not re.fullmatch(r'kindi-[a-z0-9][a-z0-9_-]{0,39}',p['name'])) or p.get('compose') or (original and p['name']!='kindi') or p.get('bind') not in NETWORKS.values():
+    if (not original and not re.fullmatch(INSTANCE_NAME,p['name'])) or p.get('compose') or (original and p['name']!='kindi') or p.get('bind') not in NETWORKS.values():
         messagebox.showinfo('Custom setup','Use the original deployment tool for this instance.');return
     w=tk.Toplevel(bg=WHITE,padx=22,pady=18);w.title('Upgrade and settings');w.grab_set()
     label(w,p['name'],15,INK,True).grid(row=0,column=0,columnspan=3,sticky='w')
@@ -2206,6 +2223,437 @@ def paint_gpu(widgets,g):
     else:bar.place_forget()
 
 
+# Planner and published container IDs are separate upstream interfaces.
+BUNDLED = MODELS + ['bonsai-27b','bonsai25-27b','nemotron-e4b','lightning-30b','nanbeige-33b','minicpm5-2b','lfm3-1.7b']
+PLAN_IDS = '2b 4b 9b 27b nemotron lightning nanbeige flashnext a3b ornith qwen4 qwen4tf dsv41'.split()
+
+
+def slug_for(value):
+    return re.sub('[^A-Za-z0-9_-]','-',value)[:40]
+
+
+def valid_id(value):
+    return isinstance(value,str) and bool(re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}',value))
+
+
+def image_models():
+    local()
+    text=run('docker','run','--rm','--network=none','--pull=never',IMAGE,'models','--json',timeout=40)
+    values=json.loads(text)
+    ids=[item['id'] for item in values if isinstance(item,dict) and valid_id(item.get('id'))]
+    if not ids:raise ValueError('Empty image catalog')
+    return ids
+
+
+def catalog_keys(text):
+    # Read only literal IDs. Never import or evaluate downloaded Python.
+    block=re.search(r'(?ms)^MODELS\s*=\s*\{(.*?)^\}',text)
+    if not block:return []
+    return [key for key in re.findall(r"""(?m)^\s{1,8}["']([^"']+)["']\s*:""",block[1]) if valid_id(key)]
+
+
+def fill_models(window,box,notice,planner=False):
+    results=queue.Queue()
+    def discover():
+        found=[]
+        sources=[]
+        try:
+            tag=latest_release(raw=True)
+            if re.fullmatch(r'v?\d+\.\d+\.\d+',tag):
+                file='place' if planner else 'catalog'
+                text=run('curl','-q','-fsSL','--proto','=https','--proto-redir','=https','--max-time','9',
+                         '--max-filesize','1048576',f'https://raw.githubusercontent.com/ahtx/kindi/{tag}/kindi/{file}.py')
+                found=catalog_keys(text)
+                if found:sources.append(tag)
+        except Exception:pass
+        results.put((found[:],sources[:],False))
+        if planner:
+            try:
+                local()
+                help_text=run('docker','run','--rm','--network=none','--pull=never',IMAGE,'plan','--help',timeout=35)
+                match=re.search(r'comma separated\s*\(([^)]+)\)',help_text)
+                if match:
+                    found.extend(x for x in match[1].split() if valid_id(x))
+                    sources.append('local planner')
+            except Exception:pass
+            results.put((found,sources,True))
+        else:
+            try:
+                found.extend(image_models())
+                sources.append('local CUDA image')
+            except Exception:pass
+            results.put((found,sources,True))
+    def read():
+        try:extra,sources,done=results.get_nowait()
+        except queue.Empty:
+            window.after(200,read)
+            return
+        options=list(dict.fromkeys([*(PLAN_IDS if planner else BUNDLED),*extra]))
+        if not planner:MODELS[:]=list(dict.fromkeys([*MODELS,*options]))
+        elif hasattr(window,'installer_box'):
+            window.installer_box.configure(values=list(dict.fromkeys([*options,'bonsai25-27b','inkling','qwen38-27b'])))
+        box.configure(values=options)
+        notice.config(text=f'{len(options)} model IDs • Included list'+(' + '+' + '.join(sources) if sources else ' (offline fallback)' if done else '')+
+                      ('' if done else ' • Checking local image…'))
+        if not done:window.after(200,read)
+    threading.Thread(target=discover,daemon=True).start()
+    window.after(100,read)
+
+
+def verify_catalog(model):
+    if not valid_id(model):raise ValueError('Invalid model ID.')
+    if model not in ('bonsai-2b','bonsai-4b','bonsai-9b') and model not in image_models():
+        raise ValueError('Selected model is absent from this CUDA image. Try the official installer in Planner.')
+
+
+def share_check(target,peers,inventory,required):
+    if not target.get('managed') or policy(target)!='no' or not target['gpu'].startswith('GPU-') or ',' in target['gpu']:
+        raise ValueError('Use Manual start only on the additional single-GPU Commander instance.')
+    busy=[x for x in peers if x['id']!=target['id'] and x['state'] in ACTIVE and overlap(target,x)]
+    if any(not x.get('managed') or x['gpu']!=target['gpu'] or x['state']!='running' or not x.get('ok') for x in busy):
+        raise ValueError('Only ready Commander instances on one confirmed GPU can share.')
+    gpu=next((g for g in inventory if g['id']==target['gpu']),None)
+    if not gpu or not gpu.get('total') or gpu.get('used') is None:
+        raise ValueError('Missing GPU telemetry.')
+    free=gpu.get('free')
+    if free is None:raise ValueError('Free memory is unavailable. Cannot verify sharing.')
+    if required<512 or required+512>free:
+        raise ValueError(f'{free} MiB free. Leave 512 MiB beyond the estimated requirement.')
+    return free
+
+
+def shared_start(app,p):
+    from tkinter import simpledialog
+    free=share_check(p,app.ps,app.gs,512)
+    need=simpledialog.askinteger('Manual shared start',f'{free:,} MiB free on the card. Enter expected peak MiB for this model INCLUDING context and caches. Use a solo measurement. No memory limit is enforced.',parent=app.r,minvalue=512,maxvalue=free-512)
+    if need is None:return
+    if not messagebox.askyesno('Share this GPU?',f"Start {p['name']} alongside {', '.join(conflict(p,app.ps))}? An underestimate can cause out-of-memory errors or interrupt both servers. This applies to this start only.",default='no',parent=app.r):return
+    def start():
+        with operation_lock():
+            current,peers=current_instance(p)
+            if current['gpu']!=p['gpu'] or current['state'] not in ('created','exited'):raise ValueError('Instance changed.')
+            for other in peers:
+                if other['state']=='running' and overlap(current,other):ready(other)
+            share_check(current,peers,cards(),need)
+            run('docker','start',current['id'],timeout=90)
+            record('Manual shared start '+current['name'])
+    app.work(start)
+
+
+def number(value,low=1024,high=65535):
+    if not re.fullmatch('[0-9]+',str(value)) or not low<=int(value)<=high:
+        raise ValueError(f'Expected a number from {low} to {high}.')
+    return str(int(value))
+
+
+def split_specs(text):
+    parts=text.split()
+    if not parts:raise ValueError('Add a placement first.')
+    seen=set()
+    for part in parts:
+        if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]*:[0-9A-Za-z,+-]+(@[0-9]+)?',part):
+            raise ValueError('Use MODEL:CARDS or MODEL:CARDS@PORT, separated by spaces.')
+        cardspec,sep,port=part.split(':')[1].partition('@')
+        if sep:number(port)
+        for gpu in re.split('[,+]',cardspec.rstrip('+')):
+            if not re.fullmatch(r'\d+|GPU-[a-fA-F0-9-]+',gpu) or gpu in seen:
+                raise ValueError('Invalid or repeated GPU. A Kindi plan assigns each card once.')
+            seen.add(gpu)
+    return parts
+
+
+def group_base(p):
+    if not re.fullmatch('[A-Za-z][A-Za-z0-9_-]{0,30}',p['name']):raise ValueError('Start with a letter and use 1-31 characters (A-Z, a-z, 0-9, hyphens or underscores).')
+    base=Path(p['base']).expanduser()
+    if not base.is_absolute() or not re.fullmatch(r'[/a-zA-Z0-9_. -]+',str(base)) or '..' in base.parts:
+        raise ValueError('Use an absolute parent folder with simple characters.')
+    name='kindi-'+p['name']
+    port=number(p['port'])
+    route=number(p['route']) if p['route']!='0' else '0'
+    if route==port:raise ValueError('Router and server ports must differ.')
+    return name,base.resolve()/p['name'],port,route
+
+
+def plan_args(p,as_json=True):
+    name,_,port,route=group_base(p)
+    args=['plan','--name',name,'--port-base',port,'--front-port',route]
+    if p['mode']=='Placement':
+        args+=['--place',*split_specs(p['spec'])]
+    elif p['mode']=='Automatic':
+        if p['models']:
+            if not all(valid_id(m) for m in p['models'].split(',')):raise ValueError('Use comma-separated planner IDs.')
+            args+=['--model',p['models']]
+        if p['use']:
+            if not re.fullmatch(r'\d+(,\d+)*',p['use']):raise ValueError('Use comma-separated GPU numbers.')
+            args+=['--use',p['use']]
+    else:raise ValueError('Choose Automatic or Placement to use kindi plan.')
+    if as_json:args+=['--pick',number(p['pick'],1,9999),'--json']
+    return args
+
+
+def planner_run(p,as_json=True):
+    local()
+    cmd=['docker','run','--rm','--network=none','--pull=never','--gpus','all',IMAGE,*plan_args(p,as_json)]
+    return run(*cmd,timeout=90)
+
+
+def plan_summary(plan,name,route):
+    if plan.get('format')!=1 or not plan.get('servers'):raise ValueError('Unknown or empty plan.')
+    ports=set()
+    claimed=set()
+    names=set()
+    lines=[]
+    for srv in plan['servers']:
+        n=srv['name']
+        if not re.fullmatch(re.escape(name)+r'(-[0-9]+|-dsv41)?',n) or n in names or not valid_id(srv['model']):
+            raise ValueError('Plan server names must match this new group.')
+        names.add(n)
+        ids=[srv['main'],*srv['experts']] if srv['engine']=='dsv41' else srv['cards']
+        if not ids:raise ValueError('Plan has no GPU assignment.')
+        for uid in ids:
+            if not re.fullmatch('GPU-[0-9a-fA-F-]+',uid) or uid in claimed:raise ValueError('Duplicate or unknown GPU in plan.')
+            claimed.add(uid)
+        port=number(srv['port'])
+        if port in ports or port==route:raise ValueError('Duplicate port in plan.')
+        ports.add(port)
+        lines.append(f"{n}   {srv['model']}   port {port}\n    "+' + '.join(ids))
+    return '\n'.join(lines),claimed,ports
+
+
+def install_args(p,path,plan_file=None):
+    name,_,port,route=group_base(p)
+    args=['--dir',str(path),'--name',name,'--port',port,'--route-port',route]
+    if plan_file:args+=['--plan',str(plan_file)]
+    elif p['mode']=='Setup number':
+        if not re.fullmatch(r'\d+(x\d+)?(,\d+(x\d+)?)*',p['config']):raise ValueError('Use setup numbers such as 4,9 or 2x2.')
+        args+=['--config',p['config']]
+    elif p['mode']=='Installer':
+        if p['model']:
+            if not valid_id(p['model']):raise ValueError('Invalid installer model.')
+            args+=['--model',p['model']]
+        if p['gpu']:
+            if not re.fullmatch(r'auto|all|cpu|amd\d*|arc|vulkan|\d+(,\d+)?',p['gpu']):raise ValueError('Invalid GPU selection.')
+            args+=['--gpu',p['gpu']]
+    else:raise ValueError('Generate a Kindi plan first.')
+    if p['ctx']:args+=['--ctx',number(p['ctx'],512,2147483647)]
+    if p['threads']:args+=['--threads',number(p['threads'],1,65535)]
+    if p['memory']:
+        if not re.fullmatch(r'[1-9]\d*[gGmMkK]?',p['memory']):raise ValueError('Use a memory limit such as 8g.')
+        args+=['--memory',p['memory']]
+    if p['runtime'] not in ('docker','podman','auto'):raise ValueError('Unknown runtime.')
+    args+=['--runtime',p['runtime']]
+    if p['dflash'] and p['no-dflash']:raise ValueError('Choose one DFlash setting.')
+    for flag in ('lan','no-pair','no-dspine','no-dspark','no-mtp','dflash','no-dflash'):
+        if p[flag]:args+=['--'+flag]
+    return args+['--with-bridge' if p['bridge'] else '--no-bridge']
+
+
+def fresh_group(p,plan):
+    name,path,port,route=group_base(p)
+    if path.exists() or path.is_symlink():raise ValueError('Choose a new folder. Existing installs must use Upgrade.')
+    local()
+    names=run('docker','ps','-a','--format','{{.Names}}').splitlines()
+    if any(n==name or n.startswith(name+'-') for n in names):raise ValueError('Existing container name overlaps this group.')
+    ports=set() if plan else {port}
+    if route!='0':ports.add(route)
+    peers=instances()
+    reserved_ports={x['port'] for x in peers}
+    for instance in peers:
+        if instance.get('path') and related(path,Path(instance['path']).resolve()):
+            raise ValueError('The new directory overlaps existing instance data.')
+    if plan:
+        summary,ids,extra=plan_summary(plan,name,route)
+        print(summary,flush=True)
+        ports.update(extra)
+        if not ids.issubset({g['id'] for g in cards()}):raise ValueError('GPU inventory changed.')
+        peers=[x for x in peers if overlap({'gpu':','.join(ids)},x)]
+    if reserved_ports & ports:
+        raise ValueError('A Kindi instance already has that port.')
+    if any(x['state'] in ACTIVE or policy(x)=='always' for x in peers):
+        raise ValueError('A running or always-start instance may overlap. Use explicit placement on free GPUs.')
+    for port in ports:
+        with socket.socket() as sock:sock.bind(('0.0.0.0',int(port)))
+
+
+def advanced(p):
+    import shlex
+    name,path,_,route=group_base(p)
+    with tempfile.TemporaryDirectory() as tmp:
+        script=Path(tmp)/'install.sh'
+        download_installer(script)
+        if p['action']=='Help':
+            sp.run(['bash',str(script),'--help'],check=True)
+            return
+        plan=None
+        file=None
+        if p['mode'] in ('Automatic','Placement'):
+            plan=json.loads(planner_run(p))
+            plan_summary(plan,name,route)
+            file=Path(tmp)/'plan.json'
+            file.write_text(json.dumps(plan))
+        args=install_args(p,Path(tmp)/'preview',file)
+        print('Official installer preview:',shlex.join(args),flush=True)
+        sp.run(['bash',str(script),'--dry-run',*args],check=True)
+        if p['action']!='Install':return
+        if p['runtime']!='docker':
+            raise ValueError('Podman and auto runtime are preview only. Choose Docker to install.')
+        if not plan and p['mode']=='Installer' and p['gpu'] in ('arc','vulkan'):
+            raise ValueError('Native graphics backends are preview only.')
+        if (plan and any(s['engine']=='dsv41' for s in plan['servers'])) or (p['mode']=='Installer' and p['model']=='dsv41'):
+            raise ValueError('DeepSeek uses a separate native data directory. Preview only.')
+        fresh_group(p,plan)
+        real=install_args(p,path,file)
+        print('New installer-managed group:',shlex.join(real))
+        print('The official installer may build images, install native services, and configure automatic startup. Check GPU, RAM, ports and names. No existing group will be backed up.')
+        if input('Type INSTALL to continue: ').strip()!='INSTALL':return
+        fresh_group(p,plan)
+        path.mkdir(parents=True,mode=0o700,exist_ok=False)
+        sp.run(['bash',str(script),*real],check=True)
+
+
+def planner_window(app):
+    w=tk.Toplevel(app.r,bg=WHITE,padx=16,pady=12)
+    w.title('Kindi planner and official installer')
+    w.transient(app.r)
+    label(w,'Plan a new installation',15,INK,True).pack(anchor='w')
+    label(w,'Automatic and Placement use your local CUDA image. Official installs are separate from managed instances.',9,MUTED).pack(anchor='w')
+    tabs=ttk.Notebook(w)
+    tabs.pack(fill='x',pady=6)
+    a,b,d=[panel(tabs,padx=12,pady=8) for i in range(3)]
+    for f,title in zip([a,b,d],['Models and GPUs','Group and ports','Installer options']):
+        tabs.add(f,text=title)
+        f.columnconfigure(1,weight=1)
+    fields={}
+    def field(frame,key,title,default='',choices=None,readonly=False):
+        row=frame.grid_size()[1]
+        label(frame,title,10).grid(row=row,column=0,sticky='w',padx=(0,10),pady=3)
+        v=fields[key]=tk.StringVar(w,default)
+        e=ttk.Entry(frame,textvariable=v,width=35) if choices is None else ttk.Combobox(frame,textvariable=v,values=choices,width=32,state='readonly' if readonly else 'normal')
+        e.grid(row=row,column=1,sticky='ew')
+        return e
+    field(a,'mode','Mode','Automatic',['Automatic','Placement','Installer','Setup number'],True)
+    box=field(a,'choice','Planner model','9b',PLAN_IDS)
+    field(a,'models','Automatic • models (CSV)')
+    field(a,'use','Automatic • GPU numbers')
+    field(a,'pick','Proposal number','1')
+    field(a,'spec','Placement • servers')
+    def add_model():
+        v=fields['models']
+        v.set(','.join(filter(None,[v.get(),fields['choice'].get()])))
+        fields['mode'].set('Automatic')
+    btn(a,'Add to models',add_model).grid(row=1,column=2,padx=6)
+    label(a,'Leave models blank for suggestions. For a split, select two GPUs and add one server.',9,MUTED).grid(row=6,column=0,columnspan=3,sticky='w')
+    gpu_list=tk.Listbox(a,selectmode='multiple',exportselection=False,height=3,width=48)
+    gpu_list.grid(row=7,column=0,columnspan=2,sticky='ew',pady=4)
+    gs=[g for g in app.gs if g.get('selectable')]
+    for g in gs:gpu_list.insert('end',f"GPU {g['index']}   {g['name']}   {memory_text(g)}")
+    def place():
+        indices=[gs[i]['id'] for i in gpu_list.curselection()]
+        if not indices:return
+        v=fields['spec']
+        v.set((v.get()+' '+fields['choice'].get()+':'+','.join(indices)).strip())
+        fields['mode'].set('Placement')
+        gpu_list.selection_clear(0,'end')
+    btn(a,'Add server',place).grid(row=7,column=2,padx=6)
+    notice=label(a,'Checking planner IDs…',9,TEAL)
+    notice.grid(row=8,column=0,columnspan=3,sticky='w')
+    fill_models(w,box,notice,True)
+    field(b,'name','Group name','group1')
+    field(b,'base','Parent directory',str(BASE))
+    def browse():
+        loc=filedialog.askdirectory(parent=w)
+        if loc:fields['base'].set(loc)
+    btn(b,'Browse',browse).grid(row=1,column=2,padx=4)
+    field(b,'port','First server port','8110')
+    field(b,'route','Router port (0 disables)','8100')
+    field(b,'ctx','Context • blank for default')
+    field(b,'memory','Container RAM (e.g. 8g)')
+    field(b,'threads','CPU threads')
+    label(b,'A group uses one new folder and may start multiple services automatically.',9,MUTED).grid(row=7,columnspan=3,sticky='w')
+    w.installer_box=field(d,'model','Installer model','',list(dict.fromkeys(PLAN_IDS+['bonsai25-27b','inkling','qwen38-27b'])))
+    field(d,'gpu','Installer GPU or CPU','auto',['auto','all','cpu','amd','arc','vulkan']+[g['index'] for g in gs])
+    field(d,'config','Setup number (e.g. 4,9)')
+    field(d,'runtime','Container runtime','docker',['docker','auto','podman'],True)
+    opts=panel(d)
+    opts.grid(row=4,columnspan=3,sticky='w')
+    for i,k in enumerate(['lan','bridge','no-pair','no-dspine','no-dspark','no-mtp','dflash','no-dflash']):
+        fields[k]=tk.BooleanVar(w,False)
+        tk.Checkbutton(opts,text={'lan':'LAN + generated key','bridge':'Install Bridge'}.get(k,'--'+k),variable=fields[k],bg=WHITE).grid(row=i//3,column=i%3,sticky='w')
+    label(d,'Select Installer or Setup number on the first tab to use the corresponding fields.',9,MUTED).grid(row=5,columnspan=3,sticky='w')
+    from tkinter.scrolledtext import ScrolledText
+    result=ScrolledText(w,height=7,width=78,bg='#142d40',fg='white',wrap='word',font=('TkFixedFont',10))
+    result.pack(fill='both',expand=True,pady=4)
+    def show(text):
+        result.configure(state='normal')
+        result.delete('1.0','end')
+        result.insert('end',text)
+        result.configure(state='disabled')
+    show('Try 27b,2b in Automatic, or 27b:0,1 for one split server in Placement. Use 9b:0@8101 2b:1@8102 for two servers. The planner checks hardware support. Explicit GPU choices can include busy cards.\n\nPreview runs the official installer in dry-run mode. Install repeats the preview before asking for confirmation.')
+    busy=[False]
+    def action(cmd):
+        if busy[0]:return
+        p={k:v.get().strip() if isinstance(v,tk.StringVar) else v.get() for k,v in fields.items()}
+        p['models']=p['models'].replace(' ','')
+        p['use']=p['use'].replace(' ','')
+        try:
+            if cmd=='Load':
+                filename=filedialog.askopenfilename(parent=w,filetypes=[('Kindi plan','*.json')])
+                if not filename:return
+                if Path(filename).stat().st_size>1048576:raise ValueError('Plan too large.')
+                specs=[]
+                for srv in json.loads(Path(filename).read_text())['servers']:
+                    ids=srv['main']+'+'+','.join(srv['experts']) if srv['engine']=='dsv41' else ','.join(srv['cards'])
+                    specs.append(srv['model']+':'+ids+'@'+number(srv['port']))
+                fields['spec'].set(' '.join(split_specs(' '.join(specs))))
+                fields['mode'].set('Placement')
+                tabs.select(a)
+                show('Loaded model, card and port selections only. Check group name and router port. Plan recalculates placement.')
+                return
+            if cmd=='Refresh image':
+                terminal('--refresh-image','cuda')
+                return
+            if cmd in ('Help','Preview','Install'):
+                if cmd!='Help':
+                    group_base(p)
+                    if p['mode'] in ('Automatic','Placement'):plan_args(p)
+                    else:install_args(p,'preview')
+                terminal('--advanced',json.dumps(dict(p,action=cmd)))
+                return
+            plan_args(p)
+            target=None
+            if cmd=='Save plan':
+                target=filedialog.asksaveasfilename(parent=w,defaultextension='.json',initialfile='plan.json')
+                if not target:return
+            busy[0]=True
+            show('Querying Kindi…')
+            q=queue.Queue()
+            def task():
+                try:
+                    text=planner_run(p,cmd!='Proposals')
+                    if cmd!='Proposals':
+                        parsed=json.loads(text)
+                        name,_,_,route=group_base(p)
+                        text=plan_summary(parsed,name,route)[0]
+                        if target:
+                            with open(target,'x',encoding='utf8') as output:json.dump(parsed,output,indent=2)
+                            text+='\nSaved '+target
+                    q.put(text)
+                except Exception as exc:q.put(str(exc)+'\nIf the image is missing or outdated, choose Refresh image and retry.')
+            def done():
+                try:msg=q.get_nowait()
+                except queue.Empty:w.after(200,done);return
+                busy[0]=False
+                show(msg)
+            threading.Thread(target=task,daemon=True).start()
+            w.after(100,done)
+        except Exception as exc:show(str(exc))
+    actions=panel(w)
+    actions.pack(fill='x')
+    for cmd in ['Proposals','Plan','Save plan','Load','Refresh image','Help','Preview','Install']:
+        btn(actions,cmd,lambda x=cmd:action(x),TEAL if cmd=='Install' else '#e3eef1',WHITE if cmd=='Install' else INK).pack(side='left',padx=2)
+    return w
+
+
 class App:
     def __init__(self,r):
         self.r=r
@@ -2262,6 +2710,7 @@ class App:
         backups.add_separator()
         backups.add_command(label='Preview original backup and upgrade…',command=self.plan)
         bar.add_cascade(label='Backups',menu=backups)
+        bar.add_command(label='Planner',command=lambda:planner_window(self))
         bar.add_command(label='Storage',command=lambda:storage_window(self))
         self.r.config(menu=bar)
     def plan(self):
@@ -2465,8 +2914,12 @@ class App:
         other=[] if stop else conflict(p,self.ps)
         msg=('Stop ' if stop else 'Start ')+p['name']+'?'
         if not p['managed']:msg+='\nExisting container. Verify its configuration in Details.'
+        if other and p['managed'] and policy(p)=='no':
+            try:shared_start(self,p)
+            except Exception as exc:messagebox.showerror('Cannot share GPU',str(exc),parent=self.r)
+            return
         if other:
-            messagebox.showwarning('GPU busy','Stop the other instance first or verify its GPU assignment: '+', '.join(other));return
+            messagebox.showwarning('GPU busy','To attempt a shared start set the additional instance to Manual start only in Details. Otherwise stop or check: '+', '.join(other));return
         if stop and policy(p)=='always':msg+='\nAlways start is enabled. Docker can start this instance again on reboot.'
         if (stop or not p['managed']) and not messagebox.askyesno('Confirm',msg):return
         def task():
@@ -2504,7 +2957,7 @@ class App:
             def copy():
                 self.r.clipboard_clear();self.r.clipboard_append(url);b.config(text='Copied')
             b=btn(row,'Copy local URL',copy);b.pack(side='left',padx=8)
-            if re.fullmatch(r'kindi-[a-z0-9][a-z0-9_-]{0,39}',p['name']) and (bridge_home(p['name'])/'venv/bin/python').exists():
+            if re.fullmatch(INSTANCE_NAME,p['name']) and (bridge_home(p['name'])/'venv/bin/python').exists():
                 btn(row,'Open Bridge',lambda:terminal('--bridge',p['id'])).pack(side='left',padx=4)
             btn(row,'Open folder',lambda:sp.Popen(['xdg-open',p['path']])).pack(side='left')
 
@@ -2527,6 +2980,7 @@ class App:
         label(w,'Official CUDA image   /   One persistent data folder per instance',10,MUTED).grid(row=1,column=0,columnspan=3,sticky='w',pady=(3,12))
         port=next((i for i in range(8093,65536) if str(i) not in [p['port'] for p in self.ps]),8093)
         fields={}
+        MODELS[:]=list(dict.fromkeys([*BUNDLED,*MODELS]))
         names=[f"GPU {g['index']}   {g['name']}   ({g['total'] or '—'} MiB)" for g in gs]
         for j,(k,caption,value,values) in enumerate([
           ('model','Model',MODELS[0],MODELS),('gpu','Graphics card',names[0],names),
@@ -2540,13 +2994,17 @@ class App:
             var=fields[k]=tk.StringVar(w,value)
             entry=ttk.Combobox(w,values=values,state='readonly',textvariable=var,width=41) if values else ttk.Entry(w,textvariable=var,width=43)
             entry.grid(row=j,column=1,sticky='ew')
+            if k=='model':
+                notice=label(w,'Checking model catalog…',9,MUTED)
+                notice.grid(row=16,columnspan=3,sticky='w')
+                fill_models(w,entry,notice)
             if k=='base':
                 def browse():
                     d=filedialog.askdirectory(parent=w)
                     if d:fields['base'].set(d)
                 btn(w,'…',browse).grid(row=j,column=2,padx=3)
         def rename(*args):
-            if fields['slug'].get() in MODELS:fields['slug'].set(fields['model'].get())
+            if fields['slug'].get() in [slug_for(x) for x in MODELS]:fields['slug'].set(slug_for(fields['model'].get()))
         fields['model'].trace_add('write',rename)
         info=label(w,'',9,TEAL,wraplength=510)
         info.grid(row=8,column=0,columnspan=3,sticky='w')
@@ -2559,9 +3017,18 @@ class App:
         label(w,'Startup').grid(row=14,column=0,sticky='w')
         startup,get_policy=startup_box(w,'unless-stopped')
         startup.grid(row=14,column=1,sticky='ew')
+        def prepare_share():
+            startup.set(POLICIES['no'])
+            start.set(False)
+            info.config(text='Manual sharing selected. After creation click Start and enter the measured peak memory requirement.')
+        btn(w,'Prepare for shared GPU',prepare_share).grid(row=17,columnspan=3,sticky='w',pady=3)
         options=network_options(w,9,LOCAL)
         def submit():
             p={k:v.get().strip() for k,v in fields.items()}
+            try:check_instance_name(p['slug'])
+            except ValueError as exc:
+                messagebox.showerror('Invalid instance name',str(exc),parent=w)
+                return
             p.update(options(),policy=get_policy(),gpu=gs[names.index(p['gpu'])]['id'],start=start.get())
             try:
                 guard(p,self.ps)
@@ -2575,6 +3042,10 @@ class App:
                 terminal('--install',json.dumps(p))
                 w.destroy()
             except Exception as e:messagebox.showerror('Cannot install',str(e),parent=w)
+        def open_planner():
+            w.destroy()
+            planner_window(self)
+        btn(w,'Planner / multi-GPU',open_planner).grid(row=15,column=0,columnspan=2,sticky='w',pady=(16,0))
         btn(w,'Open installer in terminal',submit,TEAL,WHITE).grid(row=15,column=0,columnspan=3,sticky='e',pady=(16,0))
 
 def main():
@@ -2596,7 +3067,7 @@ def main():
     if sys.argv[1:]:
         try:
             mode,value=sys.argv[1:]
-            if mode in ('--install','--legacy','--upgrade','--plan','--backup','--context','--delete'):logged_operation(mode,value)
+            if mode in ('--advanced','--refresh-image','--install','--legacy','--upgrade','--plan','--backup','--context','--delete'):logged_operation(mode,value)
             elif mode=='--bridge' and re.fullmatch('[0-9a-f]{64}',value):
                 open_bridge(value)
             elif mode=='--logs' and re.fullmatch('[0-9a-f]{64}',value):
